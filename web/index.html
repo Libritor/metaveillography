@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metaveillograph</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0b0d10; color: #e9e6df;
+    font: 14px/1.5 system-ui, "Segoe UI", sans-serif; overflow: hidden; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 18px; top: 16px; width: 330px; padding: 16px 18px 14px;
+    background: rgba(13, 16, 20, 0.86); border: 1px solid #262d36; border-radius: 10px; }
+  h1 { margin: 0 0 4px; font-size: 19px; font-weight: 650; letter-spacing: 0.01em; }
+  #lead { margin: 0 0 12px; color: #a9b1bb; text-wrap: pretty; }
+  button { font: inherit; font-weight: 600; color: #14100a; background: #ffb347; border: 0;
+    border-radius: 7px; padding: 9px 14px; cursor: pointer; }
+  button:hover { background: #ffc266; }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  button[disabled] { background: #2a313a; color: #7c8591; cursor: default; }
+  #xrnote { margin: 8px 0 0; color: #7c8591; font-size: 12.5px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 14px 0 0;
+    font-variant-numeric: tabular-nums; }
+  dt { color: #7c8591; }
+  dd { margin: 0; }
+  #legend { display: flex; align-items: center; gap: 8px; margin-top: 14px; color: #a9b1bb; font-size: 12.5px; }
+  #ramp { flex: 1; height: 8px; border-radius: 4px;
+    background: linear-gradient(90deg, rgb(153,18,8), rgb(255,107,15) 40%, rgb(255,219,77) 75%, rgb(255,255,235)); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: rgb(110,135,166); flex: none; }
+  #keys { margin-top: 12px; color: #7c8591; font-size: 12.5px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js", "three/addons/": "./vendor/addons/" } }
+</script>
+</head>
+<body>
+<div id="hud">
+  <h1>Metaveillograph</h1>
+  <p id="lead">Carry the light through the room. Where the camera sees it, a glowing dot stays in the air. Where it does not, a grey one.</p>
+  <button id="enter" disabled>Enter passthrough</button>
+  <p id="xrnote">Looking for a headset…</p>
+  <dl>
+    <dt>Camera</dt><dd id="s-cam">–</dd>
+    <dt>Wand</dt><dd id="s-wand">–</dd>
+    <dt>Cells</dt><dd id="s-cells">–</dd>
+    <dt>Solved</dt><dd id="s-fit">–</dd>
+    <dt>Delay</dt><dd id="s-lat">–</dd>
+  </dl>
+  <div id="legend"><span class="dot"></span><span>not seen</span><span>faint</span><span id="ramp"></span><span>strong</span></div>
+  <div id="keys">In the headset: trigger pauses · hold A clears · B saves</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const qs = new URLSearchParams(location.search);
+const wandHand = qs.get('hand') === 'left' ? 'left' : 'right';
+const MAX = 150000;
+const $ = (id) => document.getElementById(id);
+const mv = window.__mv = { ws: 'closed', cells: 0, seen: 0, unseen: 0, fit: false, xr: false, sent: [] };
+
+// ---------------------------------------------------------------- scene
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x0b0d10, 1);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.02, 80);
+camera.position.set(-3.4, 3.0, 2.6);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0.2, 1.0, -0.8);
+controls.enableDamping = true;
+controls.update();
+
+const grid = new THREE.GridHelper(8, 16, 0x3a434f, 0x1d232b);
+scene.add(grid);
+
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------------------------------------------------------------- the veillogram
+const pos = new Float32Array(MAX * 3), col = new Float32Array(MAX * 3), siz = new Float32Array(MAX);
+const logr = new Float32Array(MAX), isSeen = new Uint8Array(MAX);
+const geo = new THREE.BufferGeometry();
+const aPos = new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage);
+const aCol = new THREE.BufferAttribute(col, 3).setUsage(THREE.DynamicDrawUsage);
+const aSiz = new THREE.BufferAttribute(siz, 1).setUsage(THREE.DynamicDrawUsage);
+geo.setAttribute('position', aPos);
+geo.setAttribute('aColor', aCol);
+geo.setAttribute('aSize', aSiz);
+geo.setDrawRange(0, 0);
+const dots = new THREE.ShaderMaterial({
+  uniforms: { uScale: { value: 400 } },
+  vertexShader: `
+    attribute vec3 aColor; attribute float aSize; uniform float uScale; varying vec3 vColor;
+    void main() {
+      vec4 mvp = modelViewMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mvp;
+      gl_PointSize = max(1.5, aSize * uScale * projectionMatrix[1][1] / max(0.05, -mvp.z));
+      vColor = aColor;
+    }`,
+  fragmentShader: `
+    varying vec3 vColor;
+    void main() {
+      vec2 d = gl_PointCoord - 0.5;
+      float r2 = dot(d, d);
+      if (r2 > 0.25) discard;
+      gl_FragColor = vec4(vColor * (1.0 - 0.9 * r2), 1.0);
+    }`,
+});
+const cloud = new THREE.Points(geo, dots);
+cloud.frustumCulled = false;
+scene.add(cloud);
+
+let cell = 0.04, lo = 2.0, hi = 4.0, count = 0;
+const slot = new Map();
+
+function glow(v, out, o) {
+  v = Math.min(1, Math.max(0, v));
+  const s = [[0, 0.60, 0.07, 0.03], [0.4, 1.00, 0.42, 0.06], [0.75, 1.00, 0.86, 0.30], [1, 1.00, 1.00, 0.92]];
+  for (let i = 1; i < s.length; i++) {
+    if (v <= s[i][0]) {
+      const w = (v - s[i - 1][0]) / (s[i][0] - s[i - 1][0]);
+      for (let k = 0; k < 3; k++) out[o + k] = s[i - 1][k + 1] + w * (s[i][k + 1] - s[i - 1][k + 1]);
+      return;
+    }
+  }
+}
+function paint(i) {
+  if (isSeen[i]) {
+    glow((logr[i] - lo) / (hi - lo), col, i * 3);
+    siz[i] = cell * 0.95;
+  } else {
+    col[i * 3] = 0.43; col[i * 3 + 1] = 0.53; col[i * 3 + 2] = 0.65;
+    siz[i] = cell * 0.5;
+  }
+}
+function recount() {
+  let s = 0;
+  for (let i = 0; i < count; i++) s += isSeen[i];
+  mv.cells = count; mv.seen = s; mv.unseen = count - s;
+}
+function putCells(list) {
+  for (const c of list) {
+    const key = c[0] + ',' + c[1] + ',' + c[2];
+    let i = slot.get(key);
+    if (i === undefined) {
+      if (count >= MAX) continue;
+      i = count++;
+      slot.set(key, i);
+      pos[i * 3] = (c[0] + 0.5) * cell; pos[i * 3 + 1] = (c[1] + 0.5) * cell; pos[i * 3 + 2] = (c[2] + 0.5) * cell;
+    }
+    isSeen[i] = c[3] > c[4] ? 1 : 0;
+    logr[i] = c[5];
+    paint(i);
+  }
+  aPos.needsUpdate = aCol.needsUpdate = aSiz.needsUpdate = true;
+  geo.setDrawRange(0, count);
+  recount();
+}
+function resetCells() {
+  slot.clear(); count = 0; geo.setDrawRange(0, 0); recount();
+}
+function repaintAll() {
+  for (let i = 0; i < count; i++) paint(i);
+  aCol.needsUpdate = aSiz.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------- the solved camera
+const frustum = new THREE.LineSegments(
+  new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(16 * 3), 3)),
+  new THREE.LineBasicMaterial({ color: 0x9fe8ff }));
+frustum.frustumCulled = false; frustum.visible = false;
+scene.add(frustum);
+const camBall = new THREE.Mesh(new THREE.SphereGeometry(0.035, 16, 12), new THREE.MeshBasicMaterial({ color: 0x9fe8ff }));
+camBall.visible = false;
+scene.add(camBall);
+const simBox = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.06, 0.06),
+  new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true }));
+simBox.visible = false;
+scene.add(simBox);
+
+function showFit(f) {
+  mv.fit = !!f;
+  frustum.visible = camBall.visible = !!f;
+  if (!f) return;
+  const a = frustum.geometry.attributes.position.array;
+  const C = f.C, k = f.corners;
+  let o = 0;
+  const seg = (p, q) => { a.set(p, o); a.set(q, o + 3); o += 6; };
+  for (let i = 0; i < 4; i++) { seg(C, k[i]); seg(k[i], k[(i + 1) % 4]); }
+  frustum.geometry.attributes.position.needsUpdate = true;
+  camBall.position.set(C[0], C[1], C[2]);
+}
+
+// ---------------------------------------------------------------- the wand's lamp
+const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.012, 16, 12), new THREE.MeshBasicMaterial({ color: 0x55606c }));
+lamp.visible = false;
+scene.add(lamp);
+const halo = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12),
+  new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.0, depthWrite: false }));
+lamp.add(halo);
+let lastSeenAt = -1e9, lastSeenV = 0, lightOffset = [0, 0, -0.03];
+
+// ---------------------------------------------------------------- the socket
+let ws = null, status = null, paused = false;
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onopen = () => { mv.ws = 'open'; ws.send(JSON.stringify({ type: 'hello', role: 'page' })); };
+  ws.onclose = () => { mv.ws = 'closed'; setTimeout(connect, 1000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = (e) => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'cells') putCells(d.c);
+    else if (d.type === 'now') onNow(d);
+    else if (d.type === 'status') onStatus(d);
+    else if (d.type === 'fit') showFit(d.fit);
+    else if (d.type === 'reset') resetCells();
+    else if (d.type === 'hello') {
+      cell = d.cell; lightOffset = d.offset;
+      if (d.simcam) { simBox.position.fromArray(d.simcam); simBox.visible = true; }
+    }
+  };
+}
+function send(obj) {
+  if (mv.capture) { mv.sent.push(obj); return; }      // the test's stand-in for the socket
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+function onNow(d) {
+  if (d.s) { lastSeenAt = performance.now(); lastSeenV = (d.v - lo) / (hi - lo); buzz(lastSeenV); }
+  if (!renderer.xr.isPresenting && d.p) { lamp.position.fromArray(d.p); lamp.visible = true; }
+}
+function onStatus(d) {
+  status = d; paused = d.paused;
+  if (Math.abs(d.lo - lo) > 0.05 || Math.abs(d.hi - hi) > 0.05) { lo = d.lo; hi = d.hi; repaintAll(); }
+  $('s-cam').textContent = d.camera + (d.cam_fps ? ' · ' + d.cam_fps + ' pictures/s' : '');
+  $('s-wand').textContent = d.pose_hz ? d.pose_hz + ' poses/s' + (paused ? ' · paused' : '') : 'no wand yet';
+  $('s-cells').textContent = d.counts.cells_seen + ' seen · ' + d.counts.cells_unseen + ' not';
+  $('s-fit').textContent = mv.fit ? 'yes' : d.fit_note;
+  $('s-lat').textContent = d.latency_ms + ' ms' + (d.latency_solved ? '' : ' (assumed)');
+  drawPanel();
+}
+if (!qs.has('nosocket')) connect();
+
+// ---------------------------------------------------------------- the panel seen in the headset
+const pc = document.createElement('canvas'); pc.width = 640; pc.height = 300;
+const pctx = pc.getContext('2d');
+const ptex = new THREE.CanvasTexture(pc);
+ptex.colorSpace = THREE.SRGBColorSpace;
+const panel = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.122),
+  new THREE.MeshBasicMaterial({ map: ptex, transparent: true, opacity: 0.94 }));
+panel.visible = false;
+scene.add(panel);
+function drawPanel() {
+  const c = pctx;
+  c.fillStyle = '#0d1014'; c.fillRect(0, 0, 640, 300);
+  c.fillStyle = '#e9e6df'; c.font = '600 36px system-ui, sans-serif';
+  c.fillText('Metaveillograph' + (paused ? '  (paused)' : ''), 26, 56);
+  c.font = '28px system-ui, sans-serif';
+  const lines = !status ? ['No word from the computer yet'] : [
+    status.camera,
+    status.counts.cells_seen + ' cells seen, ' + status.counts.cells_unseen + ' not',
+    mv.fit ? 'Camera solved' : status.fit_note,
+    'Trigger pause   hold A clear   B save' + (status.saved ? '   (saved)' : ''),
+  ];
+  lines.forEach((s, i) => {
+    c.fillStyle = i === 3 ? '#7c8591' : '#a9b1bb';
+    let t = s;
+    while (c.measureText(t).width > 590 && t.length > 8) t = t.slice(0, -2);
+    c.fillText(t === s ? s : t + '…', 26, 112 + i * 50);
+  });
+  ptex.needsUpdate = true;
+}
+drawPanel();
+
+// ---------------------------------------------------------------- the headset session
+const enter = $('enter');
+let xrMode = null;
+if (navigator.xr) {
+  Promise.all([
+    navigator.xr.isSessionSupported('immersive-ar').catch(() => false),
+    navigator.xr.isSessionSupported('immersive-vr').catch(() => false),
+  ]).then(([ar, vr]) => {
+    xrMode = ar ? 'immersive-ar' : vr ? 'immersive-vr' : null;
+    enter.disabled = !xrMode;
+    enter.textContent = ar ? 'Enter passthrough' : vr ? 'Enter headset view' : 'Enter passthrough';
+    $('xrnote').textContent = xrMode
+      ? 'The ' + wandHand + ' controller is the wand.'
+      : 'No headset here: this window shows the veillogram as it is made.';
+  });
+} else {
+  $('xrnote').textContent = 'No headset here: this window shows the veillogram as it is made.';
+}
+enter.onclick = async () => {
+  if (!xrMode) return;
+  try {
+    const session = await navigator.xr.requestSession(xrMode,
+      { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking'] });
+    if (xrMode === 'immersive-ar') { renderer.setClearColor(0x000000, 0); grid.visible = false; }
+    session.addEventListener('selectstart', (e) => {
+      if (e.inputSource.handedness === wandHand) send({ type: 'cmd', cmd: 'pause' });
+    });
+    session.addEventListener('end', () => {
+      mv.xr = false; panel.visible = false; panelPlaced = false;
+      renderer.setClearColor(0x0b0d10, 1); grid.visible = true;
+    });
+    await renderer.xr.setSession(session);
+    mv.xr = true;
+  } catch (err) {
+    $('xrnote').textContent = 'Could not start: ' + err.message;
+  }
+};
+
+const tmpQ = new THREE.Quaternion(), tmpV = new THREE.Vector3(), tilt = new THREE.Quaternion()
+  .setFromEuler(new THREE.Euler(-0.9, 0, 0));
+let frameNo = 0, aDownSince = 0, aFired = false, bWas = false, lastBuzz = 0, panelPlaced = false, wandPad = null;
+
+function buzz(v) {
+  const now = performance.now();
+  if (!wandPad || now - lastBuzz < 70) return;
+  lastBuzz = now;
+  const act = wandPad.hapticActuators && wandPad.hapticActuators[0];
+  if (act && act.pulse) act.pulse(0.15 + 0.6 * Math.min(1, Math.max(0, v)), 45).catch(() => {});
+}
+
+function xrTick(frame, session, ref) {
+  if (!session || !ref) return;
+  let wand = null, other = null;
+  for (const src of session.inputSources) {
+    if (src.handedness === wandHand) wand = src;
+    else if (src.handedness === 'left' || src.handedness === 'right') other = src;
+  }
+  frameNo++;
+  wandPad = wand && wand.gamepad ? wand.gamepad : null;
+
+  if (wand) {
+    let pose = null, kind = 'c';
+    if (wand.hand && frame.getJointPose) {
+      pose = frame.getJointPose(wand.hand.get('index-finger-tip'), ref); kind = 'h';
+    } else if (wand.targetRaySpace) {
+      pose = frame.getPose(wand.targetRaySpace, ref);
+    }
+    if (pose) {
+      const p = pose.transform.position, q = pose.transform.orientation;
+      const msg = { type: 'pose', t: performance.now(),
+        p: [+p.x.toFixed(4), +p.y.toFixed(4), +p.z.toFixed(4)],
+        q: [+q.x.toFixed(5), +q.y.toFixed(5), +q.z.toFixed(5), +q.w.toFixed(5)],
+        k: pose.emulatedPosition ? 0 : 1, c: kind };
+      if (frameNo % 8 === 0) {
+        const vp = frame.getViewerPose(ref);
+        if (vp) {
+          const h = vp.transform.position;
+          msg.h = [+h.x.toFixed(3), +h.y.toFixed(3), +h.z.toFixed(3)];
+        }
+      }
+      send(msg);
+      tmpQ.set(q.x, q.y, q.z, q.w);
+      tmpV.set(p.x, p.y, p.z);
+      if (kind === 'c') tmpV.add(new THREE.Vector3().fromArray(lightOffset).applyQuaternion(tmpQ));
+      lamp.position.copy(tmpV);
+      lamp.visible = true;
+    } else {
+      lamp.visible = false;
+    }
+    if (wandPad) {                       // A (or X) held for a second clears, B (or Y) saves
+      const now = performance.now();
+      const a = wandPad.buttons[4] && wandPad.buttons[4].pressed;
+      const b = wandPad.buttons[5] && wandPad.buttons[5].pressed;
+      if (a) {
+        if (!aDownSince) aDownSince = now;
+        if (!aFired && now - aDownSince > 1000) { aFired = true; send({ type: 'cmd', cmd: 'clear' }); }
+      } else { aDownSince = 0; aFired = false; }
+      if (b && !bWas) send({ type: 'cmd', cmd: 'save' });
+      bWas = !!b;
+    }
+  } else {
+    lamp.visible = false;
+  }
+
+  // the panel rides on the other controller, or stays where the session began
+  let gp = null;
+  if (other && other.gripSpace) gp = frame.getPose(other.gripSpace, ref);
+  if (gp) {
+    const p = gp.transform.position, q = gp.transform.orientation;
+    tmpQ.set(q.x, q.y, q.z, q.w);
+    panel.position.set(p.x, p.y, p.z).add(tmpV.set(0, 0.10, -0.03).applyQuaternion(tmpQ));
+    panel.quaternion.copy(tmpQ).multiply(tilt);
+    panel.visible = true; panelPlaced = true;
+  } else if (!panelPlaced) {
+    const vp = frame.getViewerPose(ref);
+    if (vp) {
+      const p = vp.transform.position, q = vp.transform.orientation;
+      tmpQ.set(q.x, q.y, q.z, q.w);
+      const fwd = tmpV.set(0, 0, -1).applyQuaternion(tmpQ); fwd.y = 0; fwd.normalize();
+      panel.position.set(p.x + fwd.x * 0.8, p.y - 0.35, p.z + fwd.z * 0.8);
+      panel.lookAt(p.x, p.y, p.z);
+      panel.visible = true; panelPlaced = true;
+    }
+  }
+}
+
+mv.xrTick = xrTick;                      // so a test can drive it with a stand-in controller
+mv.look = () => ({ lamp: lamp.visible, panel: panel.visible, lampAt: lamp.position.toArray() });
+
+// ---------------------------------------------------------------- every frame
+renderer.setAnimationLoop((time, frame) => {
+  const presenting = renderer.xr.isPresenting;
+  if (presenting && frame) xrTick(frame, renderer.xr.getSession(), renderer.xr.getReferenceSpace());
+  else controls.update();
+
+  const since = performance.now() - lastSeenAt;
+  const lit = since < 160;
+  lamp.material.color.setHex(lit ? 0xfff2d0 : 0x55606c);
+  halo.material.opacity = lit ? 0.25 + 0.4 * Math.min(1, Math.max(0, lastSeenV)) : 0.0;
+
+  let h = renderer.domElement.height;
+  if (presenting) {
+    const xc = renderer.xr.getCamera();
+    if (xc.cameras && xc.cameras.length) h = xc.cameras[0].viewport.w;
+  }
+  dots.uniforms.uScale.value = h * 0.5;
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
