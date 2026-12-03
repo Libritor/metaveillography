@@ -11,6 +11,52 @@ From the same sightings the PC solves where the camera is, which way it points a
 how wide it sees, and draws that as a wire pyramid. If the pyramid's tip sits on
 the real camera, the whole chain is right.
 
+## The last run, in pictures
+
+27 November 2026. The camera under test was a laptop's own webcam, the lamp was an
+iPhone's blinking screen, and the wearer had a Quest 3S on in passthrough. The run
+lasted seven minutes; the lamp was carried with the tracked hand for 3.7 of them.
+
+![The cells of the room in which the webcam saw the lamp glow, the others are grey; shown as a view of the room, from above and from the left side, with the camera as solved drawn as a pyramid](docs/run_20261127/veillogram.png)
+
+Each dot is a 4 cm cell of the room that the lamp passed through. It glows where
+the webcam saw the lamp (brighter where the webcam's response was stronger) and is
+grey where it did not. The glowing cells fill a wedge that opens from the laptop:
+that is the webcam's sight, left standing in the room.
+
+The pyramid is the camera as the program solved it from the sightings alone: where
+it is, which way it points, how wide it sees. The pictures in which the lamp was
+not seen took no part in that. Of the 227 pictures taken with the lamp outside the
+solved camera's view, 201 (89 %) did not see the lamp; of the 2,155 taken with it
+inside, 1,695 (79 %) did. In this run the pyramid is rough (see the third
+picture), and to the wearer its tip seemed to sit to the left of the real webcam.
+
+![Left, the webcam's long exposure with the lamp's trails; right, the 2,044 places in the same frame where the program found the lamp](docs/run_20261127/camera_picture.png)
+
+The same run in the webcam's own picture. On the left is its long exposure, the
+brightest value each pixel ever had: the lamp's trail from the camera under test's
+own place (Mann's photograph is taken from the side, by a second camera). It is
+washed out: the phone, close to the webcam at full brightness, flooded the frame.
+On the right are the places where the program found the lamp by its rhythm. The
+dots on the right follow the trails on the left.
+
+![For each sighting, how far it lies in the picture from where the solved camera would put it, against its distance from that camera: a middle value of 64 px within half a metre, 11 px beyond one metre](docs/run_20261127/agreement.png)
+
+What this run did not do well. If every sighting agreed on one camera, each would
+lie where that camera puts it. Beyond a metre they do, to a middle value of 11 px;
+within half a metre they are 64 px off. A few centimetres between the phone's
+screen and the tracked hand are a large angle close to the camera, and that gap is
+the likely reason. The solver has since been taught to solve the gap along with the
+camera; that has not yet been tried on real sightings.
+
+The pictures are made by `python picture_run.py runs\<stamp>` from what the run
+saved. For the first minute of the run's pictures, and for the last 77 seconds,
+the headset reported the wand at one fixed point: it was not moving with the
+phone. The 1,663 pictures placed while the wand stood still, nearly all of them in
+those two stretches, are left out of the first and third pictures (832 of the
+run's 834 cells are drawn). The run's own files stay on the computer that made it;
+only these pictures are kept here.
+
 ## The lamp: Mann's way
 
 In Mann's method the light itself is the display. His 1975 bulb is always slightly
@@ -134,6 +180,11 @@ run can be solved again), `head.csv` (where the wearer stood), `session.json` (t
 solved camera, the light's solved place on the wand, the delay, the settings). No picture from the
 camera under test is stored or sent, unless `-Photo` is given.
 
+`python picture_run.py runs\<stamp>` draws a saved run as three pictures (the cells
+in the room, the lamp in the camera's own picture, and how well the sightings agree
+on one camera) into `runs\<stamp>\pictures`, or into `--out <folder>`. It needs
+matplotlib, and prints the numbers the pictures show.
+
 ## What has been checked
 
 `python gate.py --live` (anaconda python), 72 checks. All but the last three groups
@@ -165,10 +216,12 @@ are against a made-up camera whose answer is known.
   full green, white while seen, no brightness loop): the lamp page ran at 60
   frames a second and kept the screen on; the webcam's picture swung about 70
   grey levels with the blink; the rhythm was found and held for 7 minutes, 2,044
-  sightings, 834 cells. The camera was not solved well in that run: the sightings
-  disagreed by 54 px, about 4 cm between the phone's screen and the tracked hand,
-  worst within half a metre of the camera; from 1 to 1.5 m they agreed to 10 px.
-  The solver has since been given the gap to solve and a refusal above 32 px.
+  sightings, 834 cells (the lamp moved with the tracked hand for 3.7 of those
+  minutes: 1,721 sightings). The camera was not solved well in that run: the
+  sightings disagreed by 54 px, about 4 cm between the phone's screen and the
+  tracked hand, worst within half a metre of the camera; from 1 to 1.5 m they
+  agreed to 11 px. The solver has since been given the gap to solve and a refusal
+  above 32 px. The pictures at the top of this page are of this run.
 
 ## What has not
 
