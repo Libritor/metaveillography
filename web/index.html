@@ -43,6 +43,7 @@
   <dl>
     <dt>Camera</dt><dd id="s-cam">–</dd>
     <dt>Wand</dt><dd id="s-wand">–</dd>
+    <dt>Lamp</dt><dd id="s-lamp">–</dd>
     <dt>Cells</dt><dd id="s-cells">–</dd>
     <dt>Solved</dt><dd id="s-fit">–</dd>
     <dt>Delay</dt><dd id="s-lat">–</dd>
@@ -100,13 +101,16 @@ geo.setAttribute('aColor', aCol);
 geo.setAttribute('aSize', aSiz);
 geo.setDrawRange(0, 0);
 const dots = new THREE.ShaderMaterial({
-  uniforms: { uScale: { value: 400 } },
+  uniforms: { uScale: { value: 400 }, uLamp: { value: new THREE.Vector3(0, -99, 0) }, uClear: { value: 0 } },
   vertexShader: `
     attribute vec3 aColor; attribute float aSize; uniform float uScale; varying vec3 vColor;
+    uniform vec3 uLamp; uniform float uClear;
     void main() {
       vec4 mvp = modelViewMatrix * vec4(position, 1.0);
       gl_Position = projectionMatrix * mvp;
       gl_PointSize = max(1.5, aSize * uScale * projectionMatrix[1][1] / max(0.05, -mvp.z));
+      // a real lamp shows the present itself: keep the dots off it
+      if (uClear > 0.0 && distance(position, uLamp) < uClear) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       vColor = aColor;
     }`,
   fragmentShader: `
@@ -194,6 +198,7 @@ function showFit(f) {
   mv.fit = !!f;
   frustum.visible = camBall.visible = !!f;
   if (!f) return;
+  if (f.offset) lightOffset = f.offset;        // where the light sits on the wand, as solved
   const a = frustum.geometry.attributes.position.array;
   const C = f.C, k = f.corners;
   let o = 0;
@@ -210,7 +215,7 @@ scene.add(lamp);
 const halo = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12),
   new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.0, depthWrite: false }));
 lamp.add(halo);
-let lastSeenAt = -1e9, lastSeenV = 0, lightOffset = [0, 0, -0.03];
+let lastSeenAt = -1e9, lastSeenV = 0, lightOffset = [0, 0, -0.03], offset0 = [0, 0, -0.03], lampMode = 'none';
 
 // ---------------------------------------------------------------- the socket
 let ws = null, status = null, paused = false;
@@ -227,7 +232,7 @@ function connect() {
     else if (d.type === 'fit') showFit(d.fit);
     else if (d.type === 'reset') resetCells();
     else if (d.type === 'hello') {
-      cell = d.cell; lightOffset = d.offset;
+      cell = d.cell; lightOffset = d.offset; offset0 = d.offset0 || d.offset; lampMode = d.lamp || 'none';
       if (d.simcam) { simBox.position.fromArray(d.simcam); simBox.visible = true; }
     }
   };
@@ -246,6 +251,7 @@ function onStatus(d) {
   if (Math.abs(d.lo - lo) > 0.05 || Math.abs(d.hi - hi) > 0.05) { lo = d.lo; hi = d.hi; repaintAll(); }
   $('s-cam').textContent = d.camera + (d.cam_fps ? ' · ' + d.cam_fps + ' pictures/s' : '');
   $('s-wand').textContent = d.pose_hz ? d.pose_hz + ' poses/s' + (paused ? ' · paused' : '') : 'no wand yet';
+  $('s-lamp').textContent = d.lamp || 'a steady light';
   $('s-cells').textContent = d.counts.cells_seen + ' seen · ' + d.counts.cells_unseen + ' not';
   $('s-fit').textContent = mv.fit ? 'yes' : d.fit_note;
   $('s-lat').textContent = d.latency_ms + ' ms' + (d.latency_solved ? '' : ' (assumed)');
@@ -269,7 +275,7 @@ function drawPanel() {
   c.fillText('Metaveillograph' + (paused ? '  (paused)' : ''), 26, 56);
   c.font = '28px system-ui, sans-serif';
   const lines = !status ? ['No word from the computer yet'] : [
-    status.camera,
+    status.lamp ? 'Lamp: ' + status.lamp : status.camera,
     status.counts.cells_seen + ' cells seen, ' + status.counts.cells_unseen + ' not',
     mv.fit ? 'Camera solved' : status.fit_note,
     'Trigger pause   hold A clear   B save' + (status.saved ? '   (saved)' : ''),
@@ -367,9 +373,13 @@ function xrTick(frame, session, ref) {
       send(msg);
       tmpQ.set(q.x, q.y, q.z, q.w);
       tmpV.set(p.x, p.y, p.z);
-      if (kind === 'c') tmpV.add(new THREE.Vector3().fromArray(lightOffset).applyQuaternion(tmpQ));
+      // a controller's light sits at the offset; a fingertip is the light, moved only by what the fit found
+      const off = new THREE.Vector3().fromArray(lightOffset);
+      if (kind !== 'c') off.sub(new THREE.Vector3().fromArray(offset0));
+      tmpV.add(off.applyQuaternion(tmpQ));
       lamp.position.copy(tmpV);
       lamp.visible = true;
+      dots.uniforms.uLamp.value.copy(tmpV);
     } else {
       lamp.visible = false;
     }
@@ -430,6 +440,7 @@ renderer.setAnimationLoop((time, frame) => {
     if (xc.cameras && xc.cameras.length) h = xc.cameras[0].viewport.w;
   }
   dots.uniforms.uScale.value = h * 0.5;
+  dots.uniforms.uClear.value = presenting && lampMode === 'page' && lamp.visible ? 0.09 : 0;
   renderer.render(scene, camera);
 });
 </script>

@@ -87,6 +87,28 @@ class PoseBuffer:
             return None
         return p + quat_rotate(q / n, np.asarray(offset, float))
 
+    def wand(self, ts):
+        """The wand itself at many times: positions (N,3), quaternions (N,4), mask of valid rows."""
+        t, p, q, k = self._arrays()
+        ts = np.atleast_1d(np.asarray(ts, float))
+        n = len(t)
+        if n < 2:
+            return np.full((len(ts), 3), np.nan), np.tile([0.0, 0.0, 0.0, 1.0], (len(ts), 1)), np.zeros(len(ts), bool)
+        i = np.searchsorted(t, ts, side="right")
+        good = (i > 0) & (i < n)
+        i0 = np.clip(i - 1, 0, n - 2)
+        i1 = i0 + 1
+        dt = t[i1] - t[i0]
+        good &= (dt <= self.max_gap) & k[i0] & k[i1]
+        a = ((ts - t[i0]) / np.where(dt > 0, dt, 1.0))[:, None]
+        pp = (1 - a) * p[i0] + a * p[i1]
+        q1 = q[i1].copy()
+        q1[np.sum(q[i0] * q1, axis=1) < 0] *= -1
+        qq = (1 - a) * q[i0] + a * q1
+        nrm = np.linalg.norm(qq, axis=1, keepdims=True)
+        good &= nrm[:, 0] > 1e-9
+        return pp, qq / np.where(nrm > 1e-9, nrm, 1.0), good
+
     def _arrays(self):
         if self._arr is None or len(self._arr[0]) != len(self.t):
             self._arr = (np.array(self.t, float),
@@ -206,6 +228,357 @@ class LightDetector:
                 "area": int(stats[j, cv2.CC_STAT_AREA])}
 
 
+class LockIn:
+    """Finds a blinking lamp by its rhythm in the camera's pictures.
+
+    After Mann's wand that "steps through light patterns and senses the
+    response": the lamp is on during the even half-periods of its own clock and
+    off during the odd ones. A place in the picture counts as "the lamp is seen
+    here" only when it went bright, dark, bright, dark in step with that
+    rhythm: every pair of neighbouring half-periods must show on-minus-off of
+    the same sign and of similar size. Somebody walking past, or a lamp
+    being switched on, changes one pair and not the others.
+
+    Times given to push() are on the lamp's clock (seconds), as well as the PC
+    can tell. The delay between the lamp's schedule and the pictures (screen,
+    exposure, USB) is not known beforehand: it is found from the pictures as
+    the delay at which the rhythm shows best, and then held.
+
+    push() returns events:
+      ("fb", tp, seen, r, z, r2)   once per half-period: is the lamp seen now, and how strongly
+                                   (r2: the same in the second colour, if one is given)
+      ("sight", tp, det)           once per picture taken while the lamp was on:
+                                   det = {u, v, r, area, z} or None (not seen)
+    r is in grey levels x pixels (the lamp's light summed over the picture).
+    No picture is kept longer than the few half-periods being compared.
+    """
+
+    def __init__(self, half, size=(640, 480), tile=32, halves=4, margin=0.012, k_sigma=8.0,
+                 min_levels=0.06, sigma_floor=0.012, agree=0.35, step=0.008, wide=5, find_halves=8):
+        self.half = float(half)
+        self.period = 2.0 * self.half
+        self.size = (int(size[0]), int(size[1]))
+        self.tw = max(4, self.size[0] // tile)
+        self.th = max(3, self.size[1] // tile)
+        self.tile_px = (self.size[0] / self.tw) * (self.size[1] / self.th)
+        self.halves = int(halves)
+        self.find_halves = max(int(find_halves), self.halves)   # a longer stretch while the delay is not yet known
+        self.margin = float(margin)
+        self.k_sigma = float(k_sigma)
+        self.min_levels = float(min_levels)
+        self.sigma_floor = float(sigma_floor)
+        self.agree = float(agree)
+        self.step = float(step)
+        self.scales = (3, int(wide)) if wide and wide > 3 else (3,)
+        self.keep = (self.find_halves + 4) * self.half + 0.15
+        self.frames = collections.deque()       # (t, tp, tiles, picture)
+        self._t = np.zeros(0)
+        self._tiles = np.zeros((0, self.th, self.tw), np.float32)
+        self._aux = None
+        self.locked = False
+        self.delay = None
+        self.history = collections.deque()      # (tp, delay) of recent strong finds
+        self.done = None                        # newest half-period already judged
+        self.last = None                        # the last judgement, for the status line
+        self._since_scan = 0
+        self._last_scan_tp = -1e9
+        self._other = 0
+        self.relocks = 0
+
+    # ---- small helpers
+    def _circ(self, a, b):
+        """a - b on the circle of one blink period, in (-period/2, period/2]."""
+        return (a - b + self.period / 2) % self.period - self.period / 2
+
+    def _classify(self, d):
+        t = self._t - d
+        h = np.floor(t / self.half).astype(np.int64)
+        x = t - h * self.half
+        return h, (x >= self.margin) & (x <= self.half - self.margin)
+
+    def _measure(self, d, h_end=None, halves=None, with_aux=False):
+        """On-minus-off at every neighbourhood of the picture, for delay d, over
+        the `halves` half-periods ending at h_end (default: the newest complete one)."""
+        halves = halves or self.halves
+        if len(self._t) < 2 * halves:
+            return None
+        h, pure = self._classify(d)
+        last = int(h[-1]) - 1 if h_end is None else int(h_end)
+        hs = [last - halves + 1 + i for i in range(halves)]
+        means = []
+        for hh in hs:
+            idx = np.nonzero((h == hh) & pure)[0]
+            if len(idx) == 0:
+                return None
+            means.append(self._tiles[idx].mean(0))
+        diffs = np.stack([(1.0 if hs[i] % 2 == 0 else -1.0) * (means[i] - means[i + 1])
+                          for i in range(halves - 1)])
+        best = None
+        for n in self.scales:
+            D = np.stack([cv2.blur(x, (n, n), borderType=cv2.BORDER_REPLICATE) for x in diffs])
+            med = np.median(D, axis=0)
+            common = float(np.median(med))          # light that reaches the whole picture alike
+            sigma = max(self.sigma_floor * 3.0 / n, 1.4826 * float(np.median(np.abs(med - common))))
+            mn, mx = D.min(0), D.max(0)
+            score = np.where((mn > 0) & (mn >= self.agree * mx), med - common, 0.0)
+            j = int(np.argmax(score))
+            ty, tx = divmod(j, self.tw)
+            peak = float(score[ty, tx])
+            z = peak / sigma
+            if best is None or z > best["z"]:
+                best = {"peak": peak, "z": z, "ty": ty, "tx": tx, "n": n, "sigma": sigma,
+                        "flux": peak * n * n * self.tile_px}
+        best.update({"hs": hs, "h": h, "pure": pure})
+        best["seen"] = bool(best["z"] >= self.k_sigma and best["peak"] * (best["n"] / 3.0) ** 2 >= self.min_levels)
+        if with_aux and self._aux is not None:
+            # the same on-minus-off in the second colour, at the place the lamp was found
+            n = best["n"]
+            am = [self._aux[np.nonzero((h == hh) & pure)[0]].mean(0) for hh in hs]
+            ad = np.stack([cv2.blur((1.0 if hs[i] % 2 == 0 else -1.0) * (am[i] - am[i + 1]), (n, n),
+                                    borderType=cv2.BORDER_REPLICATE) for i in range(halves - 1)])
+            amed = np.median(ad, axis=0)
+            best["aux"] = max(0.0, float(amed[best["ty"], best["tx"]] - np.median(amed))) * n * n * self.tile_px
+        return best
+
+    def _scan(self):
+        """The delay at which the rhythm shows best, and the measurement there."""
+        cands = np.arange(0.0, self.period - 1e-9, self.step)
+        ms = [self._measure(float(d), None, self.find_halves) for d in cands]
+        zs = np.array([m["z"] if m else 0.0 for m in ms])
+        if not len(zs) or zs.max() <= 0:
+            return None, None
+        j = int(np.argmax(zs))
+        # several neighbouring delays sort the pictures the same way: take the middle of them
+        good = zs >= 0.97 * zs[j]
+        a = b = j
+        n = len(cands)
+        while good[(a - 1) % n] and (b - a) < n - 1:
+            a -= 1
+        while good[(b + 1) % n] and (b - a) < n - 1:
+            b += 1
+        d = float((cands[j] + self.step * ((a + b) / 2.0 - j)) % self.period)
+        return d, ms[j]
+
+    def _locate(self, img, off, ty, tx, n):
+        """Where the lamp is in one picture taken while it was on: centre of the
+        brightest connected patch of (this picture minus the off pictures)."""
+        W, H = self.size
+        cx = (tx + 0.5) * W / self.tw
+        cy = (ty + 0.5) * H / self.th
+        bx = int((n / 2.0 + 1.0) * W / self.tw)
+        by = int((n / 2.0 + 1.0) * H / self.th)
+        x0, x1 = max(0, int(cx) - bx), min(W, int(cx) + bx)
+        y0, y1 = max(0, int(cy) - by), min(H, int(cy) + by)
+        D = img[y0:y1, x0:x1].astype(np.float32) - off[y0:y1, x0:x1]
+        noise = 1.4826 * float(np.median(np.abs(D - np.median(D))))
+        peak = float(D.max())
+        if peak < max(6.0, 6.0 * noise):
+            return None
+        thr = max(0.35 * peak, 4.0 * noise, 4.0)
+        mask = (D > thr).astype(np.uint8)
+        cnt, lab = cv2.connectedComponents(mask, connectivity=8)
+        py, px = np.unravel_index(int(np.argmax(D)), D.shape)
+        part = lab == lab[py, px]
+        w = np.where(part, D, 0.0).astype(np.float64)
+        tot = float(w.sum())
+        if tot <= 0:
+            return None
+        ys, xs = np.mgrid[0:D.shape[0], 0:D.shape[1]]
+        return {"u": float((xs * w).sum() / tot) + x0, "v": float((ys * w).sum() / tot) + y0,
+                "r": tot, "area": int(part.sum())}
+
+    # ---- the pictures
+    def push(self, t, img, tp=None, aux=None):
+        """One picture in the lamp's probe colour; `aux` is the same picture in
+        a second colour, whose on-minus-off at the lamp is reported with each
+        judgement (the light that is fed back)."""
+        tp = float(t if tp is None else tp)
+        tiles = cv2.resize(img.astype(np.float32), (self.tw, self.th), interpolation=cv2.INTER_AREA)
+        atiles = None if aux is None else cv2.resize(aux.astype(np.float32), (self.tw, self.th),
+                                                    interpolation=cv2.INTER_AREA)
+        self.frames.append((float(t), tp, tiles, img, atiles))
+        while self.frames and self.frames[0][0] < t - self.keep:
+            self.frames.popleft()
+        self._t = np.array([f[0] for f in self.frames])
+        self._tiles = np.stack([f[2] for f in self.frames])
+        self._aux = None if any(f[4] is None for f in self.frames) else np.stack([f[4] for f in self.frames])
+        events = []
+        self._since_scan += 1
+        if not self.locked:
+            if self._since_scan >= 3:
+                self._since_scan = 0
+                d, m = self._scan()
+                if m is None:
+                    events.append(("fb", tp, False, 0.0, 0.0, 0.0))
+                else:
+                    self.last = m
+                    strong = m["z"] >= 1.5 * self.k_sigma and m["seen"]
+                    # nothing is called seen until the rhythm has been held for a second:
+                    # one stretch that happens to fit (a television) is not the lamp
+                    events.append(("fb", tp, False, 0.0, m["z"], 0.0))
+                    if strong:
+                        self.history.append((tp, d))
+                    while self.history and self.history[0][0] < tp - 3.0:
+                        self.history.popleft()
+                    if strong:
+                        same = [x for x in self.history if abs(self._circ(x[1], d)) <= 0.012]
+                        if len(same) >= 5 and tp - same[0][0] >= 1.0:
+                            ang = np.array([x[1] for x in same]) * 2 * math.pi / self.period
+                            mean = math.atan2(np.sin(ang).mean(), np.cos(ang).mean()) * self.period / (2 * math.pi)
+                            self.locked, self.delay = True, float(mean % self.period)
+                            self.done = None
+                            self.history.clear()
+            return events
+
+        h, pure = self._classify(self.delay)
+        complete = int(h[-1]) - 1
+        if self.done is None or complete - self.done > 3:
+            self.done = complete - 1
+        while self.done < complete:
+            self.done += 1
+            m = self._measure(self.delay, self.done, None, True)
+            if m is None:
+                continue
+            # stay in the middle of the delays that sort the pictures the same way
+            if m["seen"] and m["z"] > 3 * self.k_sigma:
+                lo = self._measure((self.delay - self.step) % self.period, None)
+                hi = self._measure((self.delay + self.step) % self.period, None)
+                zl = lo["z"] if lo else 0.0
+                zh = hi["z"] if hi else 0.0
+                if zl < 0.9 * m["z"] <= zh / 0.999:
+                    self.delay = (self.delay + 0.001) % self.period
+                elif zh < 0.9 * m["z"] <= zl / 0.999:
+                    self.delay = (self.delay - 0.001) % self.period
+            self.last = m
+            events.append(("fb", tp, m["seen"], m["flux"] if m["seen"] else 0.0, m["z"],
+                           m.get("aux", 0.0) if m["seen"] else 0.0))
+            if self.done % 2 != 0:              # an off half-period ended: the on one before it has off on both sides
+                hon = self.done - 1
+                on_idx = np.nonzero((m["h"] == hon) & m["pure"])[0]
+                off_idx = np.nonzero(((m["h"] == hon - 1) | (m["h"] == hon + 1)) & m["pure"])[0]
+                off = None
+                for i in on_idx:
+                    det = None
+                    if m["seen"] and len(off_idx):
+                        if off is None:
+                            off = np.mean([self.frames[k][3] for k in off_idx], axis=0, dtype=np.float32)
+                        det = self._locate(self.frames[i][3], off, m["ty"], m["tx"], m["n"])
+                        if det is not None:
+                            det["z"] = m["z"]
+                    events.append(("sight", self.frames[i][1], det))
+
+        # now and then, look whether the rhythm shows better at another delay (the lamp page was reloaded)
+        if tp - self._last_scan_tp > 1.0:
+            self._last_scan_tp = tp
+            d, m = self._scan()
+            here = self._measure(self.delay, None, self.find_halves)
+            if (m is not None and m["seen"] and m["z"] >= 2 * self.k_sigma and abs(self._circ(d, self.delay)) > 0.024
+                    and (here is None or here["z"] < 0.5 * m["z"])):
+                self._other += 1
+                if self._other >= 3:
+                    self.delay, self.done, self._other = d, None, 0
+                    self.relocks += 1
+            else:
+                self._other = 0
+        return events
+
+
+class Feedback:
+    """How bright the lamp is told to be, from how strongly the camera sees it.
+
+    The lamp shows two lights at once, blinking together:
+
+    - a probe, in blue, always at the same strength. Blue is dim to the eye
+      and plain to a camera, so the lamp "always glows a little" (Mann's
+      words) and can always be found;
+    - the fed-back light, in red and green, at brightness `a`.
+
+    "loop" is Mann's video feedback (his 1975 bulb). What the camera gets of
+    the lamp's fed-back light, in its green pictures, sets that light:
+
+        a = floor + green response / critical        (never above full)
+
+    The green response is itself `a` times how well the camera sees that
+    place, so the brightness the camera sees raises the brightness. Far from
+    the camera, or outside its view, the lamp stays a dim blue; where the
+    camera's response per unit of lamp light passes `critical` the loop runs
+    away and the lamp goes to full white. For a small lamp that response falls
+    with the square of the distance, so there is a distance inside which the
+    lamp is full on.
+
+    "graded" has no loop: `a` follows the camera's response to the probe on a
+    log scale (full at `critical`, floor at critical / span). "off" keeps the
+    lamp at full white.
+
+    Brightness is in the screen's own (encoded) units, 0..1, which a webcam's
+    grey levels follow nearly in proportion; the light given off goes roughly
+    with its 2.2th power. `a` may change by at most `slew` times per
+    judgement, so that the pictures being compared show nearly the same lamp.
+    """
+
+    def __init__(self, mode="loop", floor=0.06, critical=1.0e6, probe=0.7, span=30.0, slew=1.25, lag=(0.12, 0.50)):
+        self.mode = mode
+        self.floor = float(floor)
+        self.critical = float(critical)
+        self.probe = float(probe)
+        self.span = float(span)
+        self.slew = float(slew)
+        self.lag = lag                          # the stretch a judgement at time t was measured over: t - lag[1] .. t - lag[0]
+        self.a = 1.0 if mode == "off" else self.floor
+        self.hist = collections.deque(maxlen=600)   # (from when, brightness told)
+        self.hist.append((-1e12, self.a))
+        self.s = 0.0                            # the camera's response per unit of probe light, last judgement
+
+    def blue(self, a=None):
+        """The lamp's blue for a given fed-back brightness: the probe, or more once the lamp is brighter than it."""
+        return max(self.probe, self.a if a is None else a)
+
+    def told(self, t0, t1=None):
+        """Mean fed-back brightness the lamp had been told over [t0, t1] (or at t0)."""
+        h = list(self.hist)
+        if t1 is None or t1 <= t0:
+            for t, a in reversed(h):
+                if t <= t0:
+                    return a
+            return h[0][1]
+        total = 0.0
+        for i, (t, a) in enumerate(h):
+            end = h[i + 1][0] if i + 1 < len(h) else float("inf")
+            lo, hi = max(t, t0), min(end, t1)
+            if hi > lo:
+                total += a * (hi - lo)
+        return total / (t1 - t0)
+
+    def probe_shown(self, t0, t1=None):
+        """The lamp's blue in the pictures of that time."""
+        return max(0.02, self.blue(self.told(t0, t1)))
+
+    def set(self, t, a):
+        a = min(1.0, max(self.floor if self.mode != "off" else 1.0, a))
+        if abs(a - self.a) > 1e-6:
+            self.a = a
+            self.hist.append((t, a))
+        return self.a
+
+    def update(self, tp, seen, r_probe, r_loop=0.0):
+        """One judgement: the camera's response to the probe and to the fed-back
+        light (grey levels x pixels). Returns the brightness to tell the lamp."""
+        self.s = r_probe / self.probe_shown(tp - self.lag[1], tp - self.lag[0]) if seen else 0.0
+        if self.mode == "off":
+            return self.set(tp, 1.0)
+        target = self.floor
+        if seen and self.mode == "loop":
+            target = self.floor + r_loop / self.critical
+        elif seen and self.s > 0:
+            target = self.floor + (1.0 - self.floor) * min(1.0, max(
+                0.0, 1.0 + math.log(self.s / self.critical) / math.log(self.span)))
+        return self.set(tp, min(max(target, self.a / self.slew), self.a * self.slew))
+
+    def quiet(self, t):
+        """No word from the camera: back to the floor."""
+        return self.set(t, self.floor if self.mode != "off" else 1.0)
+
+
 # --------------------------------------------------------------------------
 # solving the camera from the sightings
 # --------------------------------------------------------------------------
@@ -265,12 +638,17 @@ def project_cam(par, X):
     return np.c_[par[6] * xn * d + par[7], par[6] * yn * d + par[8]], z
 
 
-def fit_camera(poses, frames, offset, size, latency, search=(-0.06, 0.40), seed=0):
+def fit_camera(poses, frames, offset, size, latency, search=(-0.06, 0.40), seed=0, solve_offset=False,
+               _second=False, offset_prior=None):
     """Solve the camera under test from the sightings.
 
     frames: rows (t, seen, r, u, v). Returns (fit dict, None) or (None, reason).
     The delay between the light being somewhere and its frame arriving is
     solved too, as the delay that lets one pinhole camera explain the track.
+    With solve_offset, where the light sits on the wand is solved as well
+    (within 25 cm of `offset_prior`, the place first given, towards which it
+    is held wherever the sightings cannot tell): it shows as the wand turns in
+    the hand.
     """
     W, H = size
     F = np.asarray(frames, float).reshape(-1, 5)
@@ -342,17 +720,41 @@ def fit_camera(poses, frames, offset, size, latency, search=(-0.06, 0.40), seed=
         return None, "the sightings do not pin the camera down yet (points behind the camera)"
 
     par0 = np.r_[Rotation.from_matrix(R).as_rotvec(), C, f0, K[0, 2], K[1, 2], 0.0]
+    o0 = np.asarray(offset, float)
+    o_fit = o0
+    scale = [0.1, 0.1, 0.1, 0.2, 0.2, 0.2, f0, W, H, 0.2]
 
     def resid(par):
         p, _ = project_cam(par, Xo[k])
         return (p - xo[k]).ravel()
 
     try:
-        sol = least_squares(resid, par0, loss="soft_l1", f_scale=2.0,
-                            x_scale=[0.1, 0.1, 0.1, 0.2, 0.2, 0.2, f0, W, H, 0.2])
-        par = sol.x
+        par = least_squares(resid, par0, loss="soft_l1", f_scale=2.0, x_scale=scale).x
     except Exception:
         par = par0
+    if solve_offset:
+        _, ok = poses.lights(t - L, offset)
+        pw, qw, _ = poses.wand(t - L)
+        pw, qw = pw[ok], qw[ok]
+
+        prior = o0 if offset_prior is None else np.asarray(offset_prior, float)
+
+        def resid_o(par):
+            p, _ = project_cam(par, pw[k] + quat_rotate(qw[k], par[10:13]))
+            return np.r_[(p - xo[k]).ravel(), (par[10:13] - prior) / 0.10]
+
+        try:
+            start = np.clip(o0, prior - 0.249, prior + 0.249)
+            sol = least_squares(resid_o, np.r_[par, start], loss="soft_l1", f_scale=2.0, x_scale=scale + [0.05] * 3,
+                                bounds=(np.r_[np.full(10, -np.inf), prior - 0.25],
+                                        np.r_[np.full(10, np.inf), prior + 0.25]))
+            before = float(np.sqrt((resid(par) ** 2).mean()))
+            after = float(np.sqrt((resid_o(sol.x)[:-3] ** 2).mean()))
+            if after < before:
+                par, o_fit = sol.x[:10], sol.x[10:13]
+                Xo = pw + quat_rotate(qw, o_fit)
+        except Exception:
+            pass
     p_all, z_all = project_cam(par, Xo)
     e = np.linalg.norm(p_all - xo, axis=1)
     rms_k = float(np.sqrt((e[k] ** 2).mean()))
@@ -360,6 +762,16 @@ def fit_camera(poses, frames, offset, size, latency, search=(-0.06, 0.40), seed=
     if int(inl.sum()) < 40:
         return None, "too few sightings agree with one camera (%d)" % int(inl.sum())
     rms = float(np.sqrt((e[inl] ** 2).mean()))
+    if solve_offset and not _second and float(np.abs(o_fit - o0).max()) > 0.01:
+        # the delay was searched with the light in the wrong place on the wand: once more from the solved place
+        again, _ = fit_camera(poses, frames, tuple(o_fit), size, L, search, seed, True, True,
+                              o0 if offset_prior is None else offset_prior)
+        if again is not None and again["rms_px"] < rms:
+            return again, None
+    limit = max(12.0, 0.05 * W)
+    if rms > limit:
+        return None, ("the sightings do not agree on one camera yet (%.0f px apart): keep the light fixed to "
+                      "the wand and sweep farther from the camera" % rms)
     f, cx, cy, k1 = (float(v) for v in par[6:10])
     Rm = Rotation.from_rotvec(par[0:3]).as_matrix()
     Cw = par[3:6]
@@ -369,6 +781,7 @@ def fit_camera(poses, frames, offset, size, latency, search=(-0.06, 0.40), seed=
         ray = np.array([(u - cx) / f, (v - cy) / f, 1.0])
         corners.append((Cw + Rm.T @ ray * far).tolist())
     return {
+        "offset": [float(v) for v in o_fit],
         "C": [float(v) for v in Cw],
         "R": Rm.tolist(),
         "forward": [float(v) for v in Rm[2]],
@@ -401,9 +814,11 @@ def inside_view(fit, X, margin_px=0.0):
 # --------------------------------------------------------------------------
 
 class Metaveillograph:
-    def __init__(self, cell=0.04, offset=(0.0, 0.0, -0.03), latency=0.10, size=(640, 480)):
+    def __init__(self, cell=0.04, offset=(0.0, 0.0, -0.03), latency=0.10, size=(640, 480), solve_offset=True):
         self.cell = float(cell)
+        self.solve_offset = bool(solve_offset)
         self.offset = tuple(float(v) for v in offset)
+        self.offset0 = self.offset              # the place first given: the solved place is held towards it
         self.latency = float(latency)
         self.size = tuple(int(v) for v in size)
         self.poses = PoseBuffer()
@@ -506,10 +921,19 @@ class Metaveillograph:
 
     # ---- the measurement
     def refit(self):
-        fit, why = fit_camera(self.poses, self.frames, self.offset, self.size, self.latency)
+        """Solve the camera. When the light's place on the wand comes out more
+        than half a centimetre from where it was taken to be, that place is
+        adopted and every frame is placed again (fit["offset_changed"])."""
+        fit, why = fit_camera(self.poses, self.frames, self.offset, self.size, self.latency,
+                              solve_offset=self.solve_offset, offset_prior=self.offset0)
         if fit is None:
             self.fit_note = why
             return None
+        fit["offset_changed"] = False
+        if self.solve_offset and max(abs(a - b) for a, b in zip(fit["offset"], self.offset)) > 0.005:
+            self.offset = tuple(fit["offset"])
+            self.rebuild()
+            fit["offset_changed"] = True
         self.fit = fit
         self.fit_note = "ok"
         return fit
@@ -551,6 +975,11 @@ class Metaveillograph:
             for x, y, z, rgb, c in rows:
                 fh.write("%.4f %.4f %.4f %d %d %d %d %d\n" % (
                     x, y, z, int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255), c[0], c[1]))
+        with open(os.path.join(folder, "poses.csv"), "w", newline="") as fh:    # the wand itself, to solve again later
+            w = csv.writer(fh)
+            w.writerow(["t_s", "x_m", "y_m", "z_m", "qx", "qy", "qz", "qw", "tracked"])
+            for tt, p, q, k in zip(self.poses.t, self.poses.p, self.poses.q, self.poses.k):
+                w.writerow(["%.4f" % tt] + ["%.4f" % v for v in p] + ["%.5f" % v for v in q] + [int(k)])
         if self.head:
             with open(os.path.join(folder, "head.csv"), "w", newline="") as fh:
                 w = csv.writer(fh)
@@ -635,6 +1064,34 @@ class SimCamera:
             if xa < xb and ya < yb:
                 yy, xx = np.mgrid[ya:yb, xa:xb]
                 img[ya:yb, xa:xb] += amp * np.exp(-((xx - u) ** 2 + (yy - v) ** 2) / (2 * sig * sig))
+        return np.clip(img, 0, 255).astype(np.uint8)
+
+    def render_lamp(self, X, level, glow=0.0, radius=0.035, t=None, distract=False):
+        """Green picture (uint8) with a phone-like lamp at X: a flat disc of
+        `radius` metres whose brightness is `level` (0..1: the share of the
+        exposure during which it was on). `glow` (0..1) is the "seen" colour
+        leaking into the green channel. With `distract`, things that are not
+        the lamp move and flicker in the picture (needs the time t)."""
+        img = self.bg + self.rng.normal(0, 2.0, self.bg.shape)
+        if distract and t is not None:
+            img *= 1.0 + 0.01 * math.sin(2 * math.pi * 1.3 * t)           # the room light wavers
+            wx = int(320 + 250 * math.sin(0.9 * t))                      # somebody in a light shirt walks about
+            img[200:420, max(0, wx - 25):min(self.W, wx + 25)] = 160
+            k = int(math.floor(t / 0.08))                                # a television, new brightness 12 times a second
+            img[60:130, 500:600] = 40 + (k * 2654435761 % 181)
+        p = None if X is None else self.project(X)
+        if p is not None:
+            u, v, d = p
+            rp_true = self.f * radius / d
+            rp = max(1.2, rp_true)
+            r = int(math.ceil(rp)) + 2
+            xa, xb = max(int(u) - r, 0), min(int(u) + r + 1, self.W)
+            ya, yb = max(int(v) - r, 0), min(int(v) + r + 1, self.H)
+            if xa < xb and ya < yb:
+                yy, xx = np.mgrid[ya:yb, xa:xb]
+                cov = np.clip(rp + 0.5 - np.hypot(xx - u, yy - v), 0.0, 1.0) * min(1.0, (rp_true / 1.2) ** 2)
+                value = 8.0 + 232.0 * level + 18.0 * glow
+                img[ya:yb, xa:xb] = img[ya:yb, xa:xb] * (1 - cov) + value * cov
         return np.clip(img, 0, 255).astype(np.uint8)
 
     def truth(self):

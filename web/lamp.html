@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>Metaveillograph lamp</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #lamp { position: fixed; inset: 0; background: #000; }
+  #card { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
+    box-sizing: border-box; background: #0b0d10; color: #e9e6df; font: 17px/1.5 system-ui, "Segoe UI", sans-serif; }
+  #card > div { max-width: 380px; }
+  h1 { margin: 0 0 10px; font-size: 22px; font-weight: 650; }
+  p { margin: 0 0 12px; color: #a9b1bb; text-wrap: pretty; }
+  p.warn { color: #ffb347; }
+  button { font: inherit; font-weight: 650; color: #14100a; background: #ffb347; border: 0; border-radius: 9px;
+    padding: 14px 22px; margin-top: 6px; width: 100%; }
+  #note { position: fixed; left: 0; right: 0; bottom: max(10px, env(safe-area-inset-bottom)); text-align: center;
+    font: 12px system-ui, sans-serif; color: rgba(255, 255, 255, 0.4); pointer-events: none; }
+  video { position: fixed; width: 1px; height: 1px; opacity: 0.01; left: 0; top: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="lamp"></div>
+<div id="note"></div>
+<div id="card"><div>
+  <h1>Metaveillograph lamp</h1>
+  <p>This screen becomes the lamp. It glows a dim, blinking blue. What the camera sees of it is fed back into its brightness: it stays dim away from the camera and runs up to full white close to it.</p>
+  <p>Turn the phone's brightness all the way up and hold the screen towards the camera.</p>
+  <p class="warn">It flashes about five times a second. Do not use it if flashing light is a problem for you or anyone near you.</p>
+  <button id="start">Start the lamp</button>
+</div></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+const L = window.__lamp = { ws: 'closed', running: false, on: false, seen: false, a: 0.06, floor: 0.06, probe: 0.7,
+                            halfMs: 96, sim: false, frames: 0, flips: 0, hz: 0, wake: 'none' };
+let ws = null, lastOn = null, lastKey = '';
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/lws');
+  ws.onopen = () => { L.ws = 'open'; };
+  ws.onclose = () => { L.ws = 'closed'; L.seen = false; L.a = L.floor; setTimeout(connect, 1000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = (e) => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'cfg') {
+      if (d.half_ms) L.halfMs = d.half_ms;
+      L.sim = !!d.sim;
+      if (d.a) { L.a = L.floor = d.a; }
+      if (d.probe) L.probe = d.probe;
+      if (L.sim) send({ type: 'gl', t: performance.now(), a: L.a, s: 0 });
+    } else if (d.type === 'fb') {
+      // the camera's word: how bright to be (its response, fed back) and whether it sees the lamp
+      L.seen = !!d.s; L.a = d.a;
+      if (L.sim) send({ type: 'gl', t: performance.now(), a: L.a, s: L.seen ? 1 : 0 });
+    }
+  };
+}
+
+// The rhythm: on during the even half-periods of this page's own clock.
+// Blue is the probe, always there so the camera can find the lamp. Red and green are the light the
+// camera feeds back: what it sees of the lamp sets how bright the lamp is.
+function frame() {
+  const t = performance.now();
+  L.frames++;
+  const on = Math.floor(t / L.halfMs) % 2 === 0;
+  const a = Math.min(1, Math.max(0, L.a));
+  const rg = on ? Math.round(255 * a) : 0;
+  const b = on ? Math.round(255 * Math.max(L.probe, a)) : 0;
+  const key = rg + ',' + b;
+  if (key !== lastKey) {
+    lastKey = key;
+    $('lamp').style.backgroundColor = 'rgb(' + rg + ',' + rg + ',' + b + ')';
+  }
+  if (on !== lastOn) {
+    lastOn = on; L.on = on; L.flips++;
+    if (L.sim) send({ type: 'tr', t, on });
+  }
+  requestAnimationFrame(frame);
+}
+
+let tickFrames = 0, tickAt = 0;
+function tick() {
+  const t = performance.now();
+  send({ type: 'tick', t });
+  if (t - tickAt >= 1000) {
+    L.hz = Math.round((L.frames - tickFrames) * 1000 / (t - tickAt));
+    tickFrames = L.frames; tickAt = t;
+    send({ type: 'info', hz: L.hz, w: innerWidth, h: innerHeight, wake: L.wake, hidden: document.hidden });
+    $('note').textContent = L.ws !== 'open' ? 'no word from the computer'
+      : (L.seen ? 'seen' : 'not seen') + ' · brightness ' + Math.round(100 * L.a) + ' %';
+  }
+}
+
+async function keepAwake() {
+  try {
+    if (navigator.wakeLock) {
+      const lock = await navigator.wakeLock.request('screen');
+      L.wake = 'wake lock';
+      document.addEventListener('visibilitychange', async () => {
+        if (!document.hidden) { try { await navigator.wakeLock.request('screen'); } catch (e) {} }
+      });
+      return lock;
+    }
+  } catch (e) {}
+  // No wake lock here (a plain http page on an iPhone): a silent looping video keeps the screen on.
+  try {
+    const v = document.createElement('video');
+    v.setAttribute('playsinline', '');
+    v.setAttribute('title', 'keeps the screen on');
+    v.src = '/awake.mp4';
+    v.addEventListener('timeupdate', () => { if (v.currentTime > 4) v.currentTime = 0.2 + Math.random(); });
+    document.body.appendChild(v);
+    await v.play();
+    L.wake = 'video';
+  } catch (e) { L.wake = 'none'; }
+}
+
+function start() {
+  if (L.running) return;
+  L.running = true;
+  $('card').style.display = 'none';
+  keepAwake();
+  const el = document.documentElement;
+  if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+  connect();
+  setInterval(tick, 100);
+  requestAnimationFrame(frame);
+}
+$('start').addEventListener('click', start);
+if (qs.has('auto')) start();          // for tests: no tap
+</script>
+</body>
+</html>
